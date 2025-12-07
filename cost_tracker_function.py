@@ -4,7 +4,7 @@ description: This function is designed to manage and calculate the costs associa
 author: bgeneto
 author_url: https://github.com/bgeneto/open-webui-cost-tracker
 funding_url: https://github.com/open-webui
-version: 0.3.1
+version: 0.3.1K
 license: MIT
 requirements: requests, tiktoken, cachetools, pydantic
 environment_variables:
@@ -217,10 +217,17 @@ class ModelCostManager:
         query_lower = query.lower()
         keys_lower = {key.lower(): key for key in json_data.keys()}
 
+        # Try exact match, then prefix match (for date/variant suffixes)
         if query_lower in keys_lower:
             return keys_lower[query_lower]
+        for key in keys_lower:
+            if query_lower.startswith(key):
+                return keys_lower[key]
+        for key in keys_lower:
+            if key.startswith(query_lower):
+                return keys_lower[key]
 
-        # If no exact match is found, try fuzzy partial matching
+        # If no exact/prefix match is found, try fuzzy partial matching
         start = time.time()
         partial_ratios = [(fuzz.ratio(key, query_lower), key) for key in keys_lower]
         best_match, best_key = max(partial_ratios, key=lambda x: x[0])
@@ -305,25 +312,81 @@ class CostCalculator:
         self.user_cost_manager = user_cost_manager
 
     def calculate_costs(
-        self, model: str, input_tokens: int, output_tokens: int, compensation: float
+        self, model: str, input_tokens: int, output_tokens: int, compensation: float,
+        input_images: int = 0, output_images: int = 0, extra_payload: Optional[dict] = None
     ) -> Decimal:
+        print(f"**COST_DEBUG: calculate_costs called with model={model}, input_tokens={input_tokens}, output_tokens={output_tokens}, output_images={output_images}")
+        print(f"**COST_DEBUG: extra_payload={extra_payload}")
+        
+        # Use output_images from payload if available
+        if extra_payload and isinstance(extra_payload, dict):
+            if "num_media_completion" in extra_payload:
+                try:
+                    output_images = int(extra_payload.get("num_media_completion", 0))
+                    print(f"**COST_DEBUG: Set output_images from payload to {output_images}")
+                except Exception as e:
+                    print(f"**COST_DEBUG: Failed to parse num_media_completion: {e}")
+                    output_images = 0
+
+        # If payload didn't set images but user enabled fallback, we may have valves information from filter
+        # NOTE: We can't access self.valves here; the outlet sets extra_payload according to valves. So if we want
+        # to honor filter-specific valves, ensure outlet added num_media_completion to extra_payload before calling.
+
         model_pricing_data = self.model_cost_manager.get_model_data(model)
         if not model_pricing_data:
             print(f"{Config.INFO_PREFIX} Model '{model}' not found in costs json file!")
-        input_cost_per_token = Decimal(
-            str(model_pricing_data.get("input_cost_per_token", 0))
-        )
-        output_cost_per_token = Decimal(
-            str(model_pricing_data.get("output_cost_per_token", 0))
-        )
+        else:
+            print(f"**COST_DEBUG: Found pricing data for model: {list(model_pricing_data.keys())}")
 
+        model_lower = model.lower() if model else ""
+        is_openrouter_gemini_image = "gemini-3-pro-image-preview" in model_lower
+        print(f"**COST_DEBUG: model_lower={model_lower}, is_openrouter_gemini_image={is_openrouter_gemini_image}")
+
+        # For openrouter Gemini image models, use special pricing
+        if is_openrouter_gemini_image:
+            # Token costs (always present for text)
+            input_cost_per_token = Decimal(str(model_pricing_data.get("input_cost_per_token", 0)))
+            output_cost_per_token = Decimal(str(model_pricing_data.get("output_cost_per_token", 0)))
+            token_cost = (input_tokens * input_cost_per_token) + (output_tokens * output_cost_per_token)
+            print(f"**COST_DEBUG: Token costs - input_cost_per_token={input_cost_per_token}, output_cost_per_token={output_cost_per_token}, token_cost={token_cost}")
+            
+            # Image generation cost (only when images are generated)
+            image_cost = Decimal(0)
+            if output_images > 0:
+                output_cost_per_image = Decimal(str(model_pricing_data.get("output_cost_per_image", 0)))
+                image_cost = output_images * output_cost_per_image
+                print(f"**COST_DEBUG: Image costs - output_cost_per_image={output_cost_per_image}, output_images={output_images}, image_cost={image_cost}")
+            else:
+                print(f"**COST_DEBUG: No images generated (output_images={output_images})")
+            
+            total_cost = Decimal(float(compensation)) * (token_cost + image_cost)
+            total_cost = total_cost.quantize(Decimal(Config.DECIMALS), rounding=ROUND_HALF_UP)
+            print(f"**COST_DEBUG: Final total_cost={total_cost} (token_cost={token_cost} + image_cost={image_cost}, compensation={compensation})")
+            return total_cost
+
+        # Otherwise, use all cost fields
+        input_cost_per_token = Decimal(str(model_pricing_data.get("input_cost_per_token", 0)))
+        output_cost_per_token = Decimal(str(model_pricing_data.get("output_cost_per_token", 0)))
         input_cost = input_tokens * input_cost_per_token
         output_cost = output_tokens * output_cost_per_token
-        total_cost = Decimal(float(compensation)) * (input_cost + output_cost)
-        total_cost = total_cost.quantize(
-            Decimal(Config.DECIMALS), rounding=ROUND_HALF_UP
-        )
 
+        input_cost_per_image = Decimal(str(model_pricing_data.get("input_cost_per_image", 0)))
+        output_cost_per_image = Decimal(str(model_pricing_data.get("output_cost_per_image", 0)))
+        input_image_cost = input_images * input_cost_per_image
+        output_image_cost = output_images * output_cost_per_image
+
+        input_cost_per_image_token = Decimal(str(model_pricing_data.get("input_cost_per_image_token", 0)))
+        output_cost_per_image_token = Decimal(str(model_pricing_data.get("output_cost_per_image_token", 0)))
+        input_image_token_cost = input_tokens * input_cost_per_image_token
+        output_image_token_cost = output_tokens * output_cost_per_image_token
+
+        total_cost = (
+            input_cost + output_cost
+            + input_image_cost + output_image_cost
+            + input_image_token_cost + output_image_token_cost
+        )
+        total_cost = Decimal(float(compensation)) * total_cost
+        total_cost = total_cost.quantize(Decimal(Config.DECIMALS), rounding=ROUND_HALF_UP)
         return total_cost
 
 
@@ -341,6 +404,18 @@ class Filter:
             default=True, description="Display tokens per second metric"
         )
         debug: bool = Field(default=False, description="Display debugging messages")
+        # When the response metadata isn't available to determine number of generated images,
+        # use an optional fallback. If None -> behavior is: if model supports image_generation set to 1, else 0.
+        assume_image_count: Optional[int] = Field(
+            default=None,
+            description="Fallback image count when the response doesn't include num_media_completion",
+        )
+        # When true: if the workspace/model has `image_generation` capability, but no num_media_completion
+        # is found in the response, then the fallback will be used.
+        use_assume_image_count: bool = Field(
+            default=False,
+            description="Enable fallback image count when response metadata is missing",
+        )
         pass
 
     def __init__(self):
@@ -364,12 +439,24 @@ class Filter:
         Returns:
             str: sanitized model name
         """
-        prefixes = ["openai/", "github/", "google_genai/", "deepseek/"]
+        prefixes = [
+            "openrouter/google/",
+            "openrouter/",
+            "vertex_ai/",
+            "gemini/",
+            "google_genai/",
+            "openai/",
+            "github/",
+            "deepseek/",
+            "ai-studio/",
+            "google/",
+        ]
         suffixes = ["-tuned"]
-        # remove prefixes and suffixes
+        # remove prefixes and suffixes (checking longer prefixes first)
         for prefix in prefixes:
-            if name.startswith(prefix):
+            if name.lower().startswith(prefix.lower()):
                 name = name[len(prefix) :]
+                break  # Only remove the first matching prefix
         for suffix in suffixes:
             if name.endswith(suffix):
                 name = name[: -len(suffix)]
@@ -399,16 +486,21 @@ class Filter:
 
     def _get_model(self, body: dict, model_obj: Optional[dict] = None) -> Optional[str]:
         """
-        Sadece custom modellerde base_model_id kullan,
-        diğer durumlarda direkt body["model"]'i sanitize et.
+        Extract the actual model name, checking base_model_id first for custom/workspace models.
         """
-        # 1) Eğer incoming model_obj varsa ve custom model ise base_model_id kullan
+        # 1) Always check if model_obj has base_model_id (for workspace/custom models)
         if model_obj and isinstance(model_obj, dict):
             base = model_obj.get("info", {}).get("base_model_id")
-            if base and self._is_custom_model(body):
+            if base:
+                # Remove "OpenRouter -> " prefix if present
+                if base.startswith("OpenRouter -> "):
+                    base = base[14:]  # len("OpenRouter -> ") = 14
+                # Remove leading dot if present
+                if base.startswith("."):
+                    base = base[1:]
                 return self._sanitize_model_name(base)
 
-        # 2) Normal model bloğu
+        # 2) Fall back to body["model"]
         model_id = body.get("model")
         # bazı durumlarda open-webui 'model' parametresini model_obj['params']['model'] içinde geçiyor olabilir:
         if not model_id and model_obj:
@@ -484,9 +576,130 @@ class Filter:
 
         # --- 3) Model kimliğini belirle ve output token sayısını hesapla ---
         model_obj = model or getattr(self, "model_info", None)
+        
+        print(f"**COST_DEBUG: outlet called")
+        print(f"**COST_DEBUG: body keys: {list(body.keys())}")
+        print(f"**COST_DEBUG: model param type: {type(model)}")
+        print(f"**COST_DEBUG: model_obj type: {type(model_obj)}")
+        
+        if model_obj:
+            print(f"**COST_DEBUG: model_obj keys: {list(model_obj.keys()) if isinstance(model_obj, dict) else 'not a dict'}")
+            if isinstance(model_obj, dict):
+                print(f"**COST_DEBUG: model_obj.get('id'): {model_obj.get('id')}")
+                print(f"**COST_DEBUG: model_obj.get('name'): {model_obj.get('name')}")
+                print(f"**COST_DEBUG: model_obj.get('info'): {model_obj.get('info')}")
+                print(f"**COST_DEBUG: model_obj.get('params'): {model_obj.get('params')}")
+        
         model_id = self._get_model(body, model_obj)
         enc = tiktoken.get_encoding("cl100k_base")
-        output_tokens = len(enc.encode(get_last_assistant_message(body["messages"])))
+        
+        last_msg = get_last_assistant_message(body["messages"])
+        print(f"**COST_DEBUG: last_msg type: {type(last_msg)}")
+        if isinstance(last_msg, dict):
+            print(f"**COST_DEBUG: last_msg keys: {list(last_msg.keys())}")
+        
+        output_tokens = len(enc.encode(last_msg if isinstance(last_msg, str) else str(last_msg)))
+
+        print(f"**COST_DEBUG: model_id={model_id}, input_tokens={self.input_tokens}, output_tokens={output_tokens}")
+        
+        # Extract extra payload from body for image generation data
+        extra_payload = {}
+        
+        # Check the last assistant message for images
+        output_images = 0
+        if body.get("messages"):
+            for msg in reversed(body["messages"]):
+                if msg.get("role") == "assistant":
+                    print(f"**COST_DEBUG: Checking assistant message: {list(msg.keys())}")
+                    
+                    # Check if message has images in content
+                    content = msg.get("content", "")
+                    if isinstance(content, list):
+                        # Content is array of parts (text and images)
+                        print(f"**COST_DEBUG: Content is list with {len(content)} parts")
+                        for i, part in enumerate(content):
+                            if isinstance(part, dict):
+                                print(f"**COST_DEBUG: Part {i} keys: {list(part.keys())}")
+                                if part.get("type") == "image_url" or "image_url" in part:
+                                    output_images += 1
+                                    print(f"**COST_DEBUG: Found image in message content part {i} (list format)")
+                    elif isinstance(content, str):
+                        # Count image markdown or data URLs in text
+                        import re
+                        print(f"**COST_DEBUG: Content is string, length: {len(content)}")
+                        # Show first 500 chars to see format
+                        print(f"**COST_DEBUG: Content preview: {content[:500]}")
+                        image_patterns = [
+                            r'!\[.*?\]\(data:image',  # Markdown image with data URL
+                            r'!\[.*?\]\(/api/v1/files/',  # Open WebUI file API
+                            r'!\[.*?\]\(http.*?\.(?:png|jpg|jpeg|gif|webp)',  # Markdown image with URL
+                            r'<img[^>]+src=',  # HTML img tags
+                        ]
+                        for pattern in image_patterns:
+                            matches = re.findall(pattern, content, re.IGNORECASE)
+                            if matches:
+                                output_images += len(matches)
+                                print(f"**COST_DEBUG: Pattern '{pattern}' found {len(matches)} match(es)")
+                        if output_images == 0:
+                            print(f"**COST_DEBUG: No images found in content with current patterns")
+                        else:
+                            print(f"**COST_DEBUG: Found {output_images} image(s) in message content (string format)")
+                    
+                    # Also check for files array
+                    if "files" in msg:
+                        files = msg.get("files", [])
+                        print(f"**COST_DEBUG: Message has files array with {len(files)} file(s)")
+                        for file in files:
+                            if isinstance(file, dict):
+                                file_type = file.get("type", "")
+                                print(f"**COST_DEBUG: File type: {file_type}")
+                                if file_type.startswith("image/"):
+                                    output_images += 1
+                                    print(f"**COST_DEBUG: Found image in message files array")
+                    break
+        
+        if output_images > 0:
+            extra_payload["num_media_completion"] = output_images
+            print(f"**COST_DEBUG: Detected {output_images} generated images from message content")
+
+        # If response metadata isn't available but workspace/model is image-generation capable,
+        # and the valve use_assume_image_count is enabled, apply the assume_image_count fallback.
+        if (
+            extra_payload.get("num_media_completion", 0) == 0
+            and self.valves.use_assume_image_count
+            and isinstance(model_obj, dict)
+        ):
+            try:
+                # Try to detect if workspace model supports image_generation
+                info = model_obj.get("info", {}) if isinstance(model_obj, dict) else {}
+                capabilities = info.get("meta", {}).get("capabilities", {})
+                supports_images = bool(capabilities.get("image_generation", False))
+                if supports_images:
+                    if self.valves.assume_image_count is not None:
+                        extra_payload["num_media_completion"] = int(self.valves.assume_image_count)
+                    else:
+                        # Assume 1 image if image generation enabled but no explicit count
+                        extra_payload["num_media_completion"] = 1
+                    print(f"**COST_DEBUG: Applied valves fallback - assume num_media_completion={extra_payload[\"num_media_completion\"]}")
+            except Exception as e:
+                print(f"**COST_DEBUG: Unable to apply assume_image_count fallback: {e}")
+        
+        # Check all possible locations for OpenRouter response data
+        for key in body.keys():
+            if key not in ['model', 'messages', 'chat_id', 'session_id', 'id']:
+                print(f"**COST_DEBUG: Unexpected key '{key}' in body: {body[key]}")
+        
+        if "usage" in body:
+            extra_payload.update(body.get("usage", {}))
+            print(f"**COST_DEBUG: Found usage in body: {body.get('usage')}")
+        if "metadata" in body:
+            extra_payload.update(body.get("metadata", {}))
+            print(f"**COST_DEBUG: Found metadata in body: {body.get('metadata')}")
+        if "response" in body:
+            response_data = body.get("response", {})
+            print(f"**COST_DEBUG: Found response in body: {response_data}")
+            if isinstance(response_data, dict):
+                extra_payload.update(response_data)
 
         # --- 4) "Computing total costs..." durumu ---
         # await __event_emitter__(
@@ -505,6 +718,7 @@ class Filter:
             self.input_tokens,
             output_tokens,
             self.valves.compensation,
+            extra_payload=extra_payload,
         )
 
         # --- 6) Kullanıcı maliyet kaydını güncelle ---
